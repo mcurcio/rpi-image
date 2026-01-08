@@ -1,0 +1,32 @@
+# Netboot Kiosk Configuration for rpi-image-gen
+# ==============================================
+#
+# This configuration builds a Wayland-based kiosk image optimized for netboot.
+# Based on the rpi-image-gen webkiosk example.
+#
+# Usage:
+#   rpi-image-gen build -S /path/to/this/repo/src -c netboot-kiosk.yaml
+#
+# Required environment variable:
+#   KIOSK_URI_BASE - Base URL for the kiosk browser
+
+# Include the base minimal system with modern Debian
+# Using trixie (Debian 13) for latest packages; change to bookworm for stability
+include:
+  file: trixie-minbase-ab.yaml
+
+# Image configuration
+image:
+  # Size needs to accommodate Wayland + Chromium + dependencies
+  system_part_size: 2000M
+  name: netboot-kiosk
+
+# Layers to include
+# The 'app' layer slot is for the main application layer
+layer:
+  app: kiosk
+
+# Kiosk-specific configuration
+# These values are passed to the kiosk layer via environment variables
+kiosk:
+  url: "${KIOSK_URI_BASE}"

@@ -1,0 +1,327 @@
+#!/bin/sh
+# Netboot Initramfs Init Script
+# ==============================
+# This script runs as PID 1 in the initramfs to:
+# 1. Bring up networking via DHCP
+# 2. Fetch the SquashFS rootfs via TFTP
+# 3. Mount SquashFS as read-only lower
+# 4. Mount NFS for overlay upper/work (or tmpfs fallback)
+# 5. switch_root into the composed filesystem
+#
+# Kernel command line parameters:
+#   netboot.tftp=<server>     TFTP server IP (required)
+#   netboot.nfs=<server>      NFS server IP (optional, defaults to TFTP server)
+#   netboot.nfs_path=<path>   NFS export path (default: /srv/nfs/kiosk)
+#   netboot.rootfs=<path>     Path to rootfs on TFTP (default: shared/rootfs.squashfs)
+#   netboot.overlay=nfs|tmpfs Overlay type (default: nfs, fallback to tmpfs)
+
+set -e
+
+# Mount essential filesystems
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+# Create necessary directories
+mkdir -p /dev/pts /run /tmp /newroot /lower /overlay
+
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+
+# Logging function
+log() {
+    echo "[netboot-init] $*"
+}
+
+# Parse kernel command line
+parse_cmdline() {
+    for param in $(cat /proc/cmdline); do
+        case "$param" in
+            netboot.tftp=*)
+                TFTP_SERVER="${param#netboot.tftp=}"
+                ;;
+            netboot.nfs=*)
+                NFS_SERVER="${param#netboot.nfs=}"
+                ;;
+            netboot.nfs_path=*)
+                NFS_PATH="${param#netboot.nfs_path=}"
+                ;;
+            netboot.rootfs=*)
+                ROOTFS_PATH="${param#netboot.rootfs=}"
+                ;;
+            netboot.overlay=*)
+                OVERLAY_TYPE="${param#netboot.overlay=}"
+                ;;
+        esac
+    done
+    
+    # Defaults
+    ROOTFS_PATH="${ROOTFS_PATH:-shared/rootfs.squashfs}"
+    NFS_PATH="${NFS_PATH:-/srv/nfs/kiosk}"
+    OVERLAY_TYPE="${OVERLAY_TYPE:-nfs}"
+}
+
+# Get Pi serial number for per-device overlay
+get_serial() {
+    if [ -f /sys/firmware/devicetree/base/serial-number ]; then
+        tr -d '\0' < /sys/firmware/devicetree/base/serial-number
+    elif grep -q "^Serial" /proc/cpuinfo; then
+        grep "^Serial" /proc/cpuinfo | awk '{print $3}'
+    else
+        echo "unknown"
+    fi
+}
+
+# Bring up networking via DHCP
+setup_network() {
+    log "Bringing up network interface..."
+    
+    # Find the first ethernet interface
+    local iface=""
+    for i in /sys/class/net/eth* /sys/class/net/en*; do
+        if [ -d "$i" ]; then
+            iface=$(basename "$i")
+            break
+        fi
+    done
+    
+    if [ -z "$iface" ]; then
+        log "ERROR: No network interface found"
+        return 1
+    fi
+    
+    log "Using interface: $iface"
+    
+    # Bring up interface
+    ip link set "$iface" up
+    
+    # Wait for link
+    local count=0
+    while [ $count -lt 30 ]; do
+        if ip link show "$iface" | grep -q "state UP"; then
+            break
+        fi
+        sleep 1
+        count=$((count + 1))
+    done
+    
+    # Run DHCP client
+    # Try udhcpc (busybox) first, then dhclient
+    if command -v udhcpc >/dev/null 2>&1; then
+        log "Running udhcpc..."
+        udhcpc -i "$iface" -n -q -s /usr/share/udhcpc/default.script || \
+        udhcpc -i "$iface" -n -q
+    elif command -v dhclient >/dev/null 2>&1; then
+        log "Running dhclient..."
+        dhclient -1 "$iface"
+    else
+        log "ERROR: No DHCP client available"
+        return 1
+    fi
+    
+    # Verify we got an IP
+    if ! ip addr show "$iface" | grep -q "inet "; then
+        log "ERROR: Failed to obtain IP address"
+        return 1
+    fi
+    
+    log "Network configured:"
+    ip addr show "$iface" | grep "inet "
+}
+
+# Fetch rootfs via TFTP
+fetch_rootfs() {
+    local server="$1"
+    local path="$2"
+    local dest="/tmp/rootfs.squashfs"
+    
+    log "Fetching rootfs from tftp://${server}/${path}..."
+    
+    # Try tftp command
+    if command -v tftp >/dev/null 2>&1; then
+        tftp -g -r "$path" -l "$dest" "$server"
+    elif command -v busybox >/dev/null 2>&1; then
+        busybox tftp -g -r "$path" -l "$dest" "$server"
+    else
+        log "ERROR: No TFTP client available"
+        return 1
+    fi
+    
+    if [ ! -f "$dest" ] || [ ! -s "$dest" ]; then
+        log "ERROR: Failed to fetch rootfs"
+        return 1
+    fi
+    
+    log "Rootfs fetched successfully ($(du -h "$dest" | cut -f1))"
+    echo "$dest"
+}
+
+# Mount SquashFS as lower filesystem
+mount_squashfs() {
+    local squashfs="$1"
+    
+    log "Mounting SquashFS..."
+    mount -t squashfs -o ro "$squashfs" /lower
+    
+    if ! mountpoint -q /lower; then
+        log "ERROR: Failed to mount SquashFS"
+        return 1
+    fi
+    
+    log "SquashFS mounted at /lower"
+}
+
+# Mount overlay upper/work from NFS
+mount_nfs_overlay() {
+    local server="$1"
+    local base_path="$2"
+    local serial="$3"
+    local overlay_path="${base_path}/${serial}"
+    
+    log "Mounting NFS overlay from ${server}:${overlay_path}..."
+    
+    # Mount NFS
+    mkdir -p /nfs
+    if ! mount -t nfs -o vers=3,nolock,tcp "${server}:${overlay_path}" /nfs 2>/dev/null; then
+        if ! mount -t nfs4 "${server}:${overlay_path}" /nfs 2>/dev/null; then
+            log "WARNING: NFS mount failed, falling back to tmpfs"
+            return 1
+        fi
+    fi
+    
+    # Create upper/work directories if they don't exist
+    mkdir -p /nfs/upper /nfs/work
+    
+    # Set up overlay mount points
+    mkdir -p /overlay/upper /overlay/work
+    mount --bind /nfs/upper /overlay/upper
+    mount --bind /nfs/work /overlay/work
+    
+    log "NFS overlay mounted"
+    return 0
+}
+
+# Mount overlay upper/work on tmpfs (fallback)
+mount_tmpfs_overlay() {
+    log "Using tmpfs for overlay (state will not persist)..."
+    
+    mount -t tmpfs -o size=512M tmpfs /overlay
+    mkdir -p /overlay/upper /overlay/work
+    
+    log "tmpfs overlay mounted"
+}
+
+# Create the final overlayfs mount
+mount_overlayfs() {
+    log "Creating overlayfs..."
+    
+    mount -t overlay overlay \
+        -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work \
+        /newroot
+    
+    if ! mountpoint -q /newroot; then
+        log "ERROR: Failed to create overlayfs"
+        return 1
+    fi
+    
+    log "Overlayfs mounted at /newroot"
+}
+
+# Move mounts to new root and switch
+do_switch_root() {
+    log "Preparing to switch root..."
+    
+    # Move essential mounts to new root
+    mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run
+    
+    mount --move /proc /newroot/proc
+    mount --move /sys /newroot/sys
+    mount --move /dev /newroot/dev
+    mount --move /run /newroot/run
+    
+    log "Switching to new root..."
+    
+    # Clean up and switch
+    cd /newroot
+    exec switch_root /newroot /sbin/init
+}
+
+# Emergency shell for debugging
+emergency_shell() {
+    log "ERROR: Boot failed, dropping to emergency shell"
+    log "Type 'exit' to retry boot"
+    /bin/sh
+}
+
+# Main boot sequence
+main() {
+    log "=== Netboot Init Starting ==="
+    
+    # Parse command line
+    parse_cmdline
+    
+    # Validate required parameters
+    if [ -z "$TFTP_SERVER" ]; then
+        log "ERROR: netboot.tftp= parameter required"
+        emergency_shell
+    fi
+    
+    # Default NFS server to TFTP server
+    NFS_SERVER="${NFS_SERVER:-$TFTP_SERVER}"
+    
+    log "Configuration:"
+    log "  TFTP Server: $TFTP_SERVER"
+    log "  NFS Server: $NFS_SERVER"
+    log "  NFS Path: $NFS_PATH"
+    log "  Rootfs Path: $ROOTFS_PATH"
+    log "  Overlay Type: $OVERLAY_TYPE"
+    
+    # Get device serial for per-device overlay
+    SERIAL=$(get_serial)
+    log "  Device Serial: $SERIAL"
+    
+    # Step 1: Network
+    if ! setup_network; then
+        log "Network setup failed"
+        emergency_shell
+    fi
+    
+    # Step 2: Fetch rootfs
+    SQUASHFS=$(fetch_rootfs "$TFTP_SERVER" "$ROOTFS_PATH")
+    if [ -z "$SQUASHFS" ]; then
+        log "Rootfs fetch failed"
+        emergency_shell
+    fi
+    
+    # Step 3: Mount SquashFS
+    if ! mount_squashfs "$SQUASHFS"; then
+        log "SquashFS mount failed"
+        emergency_shell
+    fi
+    
+    # Step 4: Mount overlay
+    if [ "$OVERLAY_TYPE" = "nfs" ]; then
+        if ! mount_nfs_overlay "$NFS_SERVER" "$NFS_PATH" "$SERIAL"; then
+            log "NFS overlay failed, using tmpfs fallback"
+            mount_tmpfs_overlay
+        fi
+    else
+        mount_tmpfs_overlay
+    fi
+    
+    # Step 5: Create overlayfs
+    if ! mount_overlayfs; then
+        log "Overlayfs creation failed"
+        emergency_shell
+    fi
+    
+    # Step 6: Switch root
+    do_switch_root
+    
+    # Should never reach here
+    log "ERROR: switch_root failed"
+    emergency_shell
+}
+
+main "$@"

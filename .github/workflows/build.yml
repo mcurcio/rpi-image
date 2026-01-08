@@ -1,0 +1,69 @@
+name: Build Raspberry Pi Netboot Kiosk Image
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  # Configuration loaded from config.env is passed as environment variables
+  KIOSK_URI_BASE: http://photowall.localdomain/
+  TFTP_SERVER: 10.0.254.69
+  NFS_SERVER: 10.0.1.2
+  NFS_PATH: /srv/nfs/kiosk
+  OVERLAY_TYPE: nfs
+  PI_GENERATIONS: pi4 pi5
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Setup build environment
+        run: |
+          export PATH="/opt/rpi-image-gen:$PATH"
+          ./scripts/setup-build-env.sh
+      
+      - name: Download firmware files
+        run: ./scripts/download-firmware.sh
+      
+      - name: Build kiosk image
+        run: |
+          export PATH="/opt/rpi-image-gen:$PATH"
+          make build-host
+      
+      - name: Create build summary
+        run: |
+          echo "## Build Artifacts" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### TFTP Structure" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          find dist/tftp -type f | sort >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Rootfs Size" >> $GITHUB_STEP_SUMMARY
+          ls -lh dist/tftp/shared/rootfs.squashfs >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Version" >> $GITHUB_STEP_SUMMARY
+          cat dist/version.txt >> $GITHUB_STEP_SUMMARY
+      
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiosk-image-${{ github.sha }}
+          path: |
+            dist/
+            !dist/**/.gitkeep
+          retention-days: 30
+      
+      - name: Upload rootfs separately
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-squashfs-${{ github.sha }}
+          path: dist/tftp/shared/rootfs.squashfs
+          retention-days: 90

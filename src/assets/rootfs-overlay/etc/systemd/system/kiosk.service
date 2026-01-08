@@ -1,0 +1,63 @@
+[Unit]
+Description=Wayland Kiosk Browser
+Documentation=https://github.com/user/rpi-netboot-kiosk
+After=multi-user.target
+After=graphical.target
+Wants=graphical.target
+
+# Wait for display hardware to be ready
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+# Network is needed for the kiosk URL
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kiosk
+Group=kiosk
+
+# Environment for Wayland
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+Environment=WLR_RENDERER=pixman
+
+# Ensure runtime directory exists
+ExecStartPre=/bin/mkdir -p /run/user/1000
+ExecStartPre=/bin/chown kiosk:kiosk /run/user/1000
+ExecStartPre=/bin/chmod 0700 /run/user/1000
+
+# Launch the kiosk
+ExecStart=/usr/local/bin/kiosk-launcher
+
+# Restart policy - always restart on failure
+Restart=always
+RestartSec=5
+
+# Limit restart attempts to prevent boot loops
+# After 5 failures in 60 seconds, stop trying
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Resource limits
+# Chromium can be memory-hungry
+MemoryMax=75%
+CPUQuota=90%
+
+# Security hardening (limited due to GPU access needs)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+# Allow write access to necessary paths
+ReadWritePaths=/var/lib/chromium
+ReadWritePaths=/var/log
+ReadWritePaths=/run/user/1000
+
+# GPU access
+SupplementaryGroups=video render input audio
+
+[Install]
+WantedBy=graphical.target

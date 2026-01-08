@@ -1,0 +1,34 @@
+# Build outputs
+dist/
+work/
+
+# Downloaded firmware (can be re-downloaded)
+firmware/
+
+# rpi-image-gen artifacts
+*.img
+*.squashfs
+*.tar
+*.tar.gz
+*.tar.xz
+
+# Editor/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# Logs
+*.log
+
+# Temporary files
+tmp/
+*.tmp

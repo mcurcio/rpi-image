@@ -1,0 +1,182 @@
+#!/bin/bash
+# Kiosk Launcher Script
+# =====================
+# Reads Pi serial, enumerates outputs, constructs URL, and launches Chromium
+# in kiosk mode under the Cage Wayland compositor.
+#
+# This script is called by the kiosk.service systemd unit.
+
+set -euo pipefail
+
+# Configuration paths
+URI_BASE_FILE="/etc/kiosk/uri_base"
+CHROMIUM_DATA_DIR="/var/lib/chromium"
+
+# Logging helper
+log() {
+    echo "[kiosk-launcher] $(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a /var/log/kiosk.log
+}
+
+# Get Raspberry Pi serial number from /proc/cpuinfo
+# Format: Serial : 10000000abcd1234
+get_pi_serial() {
+    local serial
+    serial=$(grep -i "^serial" /proc/cpuinfo | awk '{print $3}' | tr -d '[:space:]')
+    if [[ -z "$serial" ]]; then
+        # Fallback: try /sys/firmware/devicetree/base/serial-number
+        if [[ -f /sys/firmware/devicetree/base/serial-number ]]; then
+            serial=$(tr -d '\0' < /sys/firmware/devicetree/base/serial-number)
+        fi
+    fi
+    if [[ -z "$serial" ]]; then
+        log "WARNING: Could not determine Pi serial, using 'unknown'"
+        serial="unknown"
+    fi
+    echo "$serial"
+}
+
+# Enumerate connected display outputs
+# Uses wlr-randr if available (requires Wayland compositor running)
+# Falls back to parsing /sys/class/drm if compositor not yet running
+get_outputs() {
+    local outputs=""
+    
+    # Try wlr-randr first (works when Wayland compositor is running)
+    if command -v wlr-randr &>/dev/null && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        outputs=$(wlr-randr --json 2>/dev/null | \
+            jq -r '.[] | select(.enabled == true) | .name' 2>/dev/null | \
+            tr '\n' ',' | sed 's/,$//')
+    fi
+    
+    # Fallback: parse /sys/class/drm for connected outputs
+    if [[ -z "$outputs" ]]; then
+        for card in /sys/class/drm/card*-*; do
+            if [[ -f "$card/status" ]]; then
+                local status
+                status=$(cat "$card/status" 2>/dev/null || echo "disconnected")
+                if [[ "$status" == "connected" ]]; then
+                    local name
+                    name=$(basename "$card" | sed 's/^card[0-9]*-//')
+                    if [[ -n "$outputs" ]]; then
+                        outputs="${outputs},${name}"
+                    else
+                        outputs="$name"
+                    fi
+                fi
+            fi
+        done
+    fi
+    
+    if [[ -z "$outputs" ]]; then
+        log "WARNING: No outputs detected, using 'unknown'"
+        outputs="unknown"
+    fi
+    
+    echo "$outputs"
+}
+
+# Read the base URI from configuration
+get_uri_base() {
+    if [[ ! -f "$URI_BASE_FILE" ]]; then
+        log "ERROR: URI base file not found: $URI_BASE_FILE"
+        exit 1
+    fi
+    
+    local uri_base
+    uri_base=$(cat "$URI_BASE_FILE" | tr -d '[:space:]')
+    
+    if [[ -z "$uri_base" ]]; then
+        log "ERROR: URI base is empty"
+        exit 1
+    fi
+    
+    echo "$uri_base"
+}
+
+# Construct the full URL with query parameters
+construct_url() {
+    local base="$1"
+    local serial="$2"
+    local outputs="$3"
+    
+    # URL encode the outputs (simple encoding for common characters)
+    local encoded_outputs
+    encoded_outputs=$(echo "$outputs" | sed 's/ /%20/g')
+    
+    # Determine separator (? or &) based on whether base URL has query params
+    local separator="?"
+    if [[ "$base" == *"?"* ]]; then
+        separator="&"
+    fi
+    
+    echo "${base}${separator}pi=${serial}&outputs=${encoded_outputs}"
+}
+
+# Main execution
+main() {
+    log "Starting kiosk launcher..."
+    
+    # Gather information
+    local serial
+    serial=$(get_pi_serial)
+    log "Pi serial: $serial"
+    
+    local uri_base
+    uri_base=$(get_uri_base)
+    log "URI base: $uri_base"
+    
+    # Note: outputs detection may be limited before compositor starts
+    # The compositor will handle multi-display spanning
+    local outputs
+    outputs=$(get_outputs)
+    log "Detected outputs: $outputs"
+    
+    # Construct final URL
+    local url
+    url=$(construct_url "$uri_base" "$serial" "$outputs")
+    log "Final URL: $url"
+    
+    # Ensure Chromium data directory exists and is writable
+    mkdir -p "$CHROMIUM_DATA_DIR"
+    
+    # Chromium flags for kiosk mode
+    # Reference: https://peter.sh/experiments/chromium-command-line-switches/
+    local chromium_flags=(
+        # Kiosk mode - fullscreen, no UI chrome
+        "--kiosk"
+        # Start maximized as fallback
+        "--start-maximized"
+        # Disable various UI elements
+        "--no-first-run"
+        "--disable-infobars"
+        "--disable-session-crashed-bubble"
+        "--disable-restore-session-state"
+        # Performance optimizations
+        "--disable-background-networking"
+        "--disable-sync"
+        "--disable-translate"
+        "--disable-features=TranslateUI"
+        # GPU acceleration (important for Pi)
+        "--enable-gpu-rasterization"
+        "--enable-zero-copy"
+        "--ignore-gpu-blocklist"
+        # Wayland-specific
+        "--ozone-platform=wayland"
+        "--enable-features=UseOzonePlatform"
+        # Data directory
+        "--user-data-dir=$CHROMIUM_DATA_DIR"
+        # Disable crash reporter
+        "--disable-breakpad"
+        # Window position (span all displays - compositor handles this)
+        "--window-position=0,0"
+    )
+    
+    log "Launching Chromium with cage compositor..."
+    
+    # Launch Chromium under cage (Wayland kiosk compositor)
+    # Cage automatically makes the application fullscreen and handles multi-display
+    # The -s flag tells cage to spawn the application
+    exec cage -s -- chromium "${chromium_flags[@]}" "$url"
+}
+
+main "$@"
